@@ -50,7 +50,12 @@ import {
   type TranscriptEntry,
 } from "../subagents";
 import { mapToolDetail } from "../tools";
-import { TranscriptStore, transcriptExists } from "../transcript";
+import {
+  TranscriptStore,
+  transcriptExists,
+  nativeTranscriptExists,
+  cleanMarkdownMath,
+} from "../transcript";
 import {
   ACP_CAPABILITIES,
   approvalPolicy,
@@ -2571,7 +2576,7 @@ async function promptSession(
         publish(session, emit, {
           type: "assistant_message",
           id: `agy:result:${turnId}`,
-          text: parsed.response ?? "",
+          text: cleanMarkdownMath(parsed.response ?? ""),
         });
       }
 
@@ -3122,9 +3127,15 @@ async function openSession(
     await updateLastTurnEndStepIndex(session);
   }
 
-  const knownHistory = conversationId !== null && transcriptExists(conversationId);
+  const geminiRoot = accountGeminiRoot(accountId);
+  const knownHistory =
+    conversationId !== null &&
+    (transcriptExists(conversationId) || nativeTranscriptExists(geminiRoot, conversationId));
   if (session.persist && conversationId !== null) {
-    session.transcript = await TranscriptStore.load(conversationId);
+    session.transcript = await TranscriptStore.load(conversationId, {
+      geminiRoot,
+      cwd: config.cwd,
+    });
   }
 
   emit({
@@ -3166,6 +3177,9 @@ async function openSession(
 
   if (input.history === "replay" && session.transcript) {
     for (const item of session.transcript.list()) {
+      if (item.type === "assistant_message" && typeof item.text === "string") {
+        item.text = cleanMarkdownMath(item.text);
+      }
       emit({
         type: "timeline.item",
         sessionId: session.sessionId,
