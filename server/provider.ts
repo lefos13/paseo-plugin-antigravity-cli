@@ -94,7 +94,12 @@ import {
   type ChildRender,
   type ChildSpawn,
 } from "./subagents";
-import { TranscriptStore, transcriptExists } from "./transcript";
+import {
+  TranscriptStore,
+  transcriptExists,
+  nativeTranscriptExists,
+  cleanMarkdownMath,
+} from "./transcript";
 import { hasEditContent, mapToolDetail, snapshotDiff } from "./tools";
 import { createAcpConnection, type AcpConnectionOptions } from "./acp/session";
 
@@ -137,12 +142,10 @@ End your turn with a concrete implementation plan for the user to approve: the f
 export const IMPLEMENT_PLAN_TEXT = "The plan is approved. Implement it now.";
 
 /**
- * A transient Antigravity outage. Captured verbatim from a real one as
- * `UNAVAILABLE (code 503): The service is currently unavailable.` in the failed result's `error`
- * (fixtures/05-unavailable.ndjson). The check is deliberately narrow: widening it would label a
- * permanent failure such as `model does-not-exist is not recognized` as worth retrying.
+ * A transient Antigravity outage or connection drop. Captured verbatim from real runs as
+ * `UNAVAILABLE (code 503): The service is currently unavailable.` or `...: EOF` in the failed result's `error`.
  */
-export const UNAVAILABLE_PATTERN = /\bUNAVAILABLE\b|\b503\b/;
+export const UNAVAILABLE_PATTERN = /\bUNAVAILABLE\b|\b503\b|\bEOF\b/;
 /**
  * agy 1.2.15+ stops at once when the plan quota is used up and the AI credits balance cannot cover
  * the request. Both strings are read off the 1.2.16 binary; no capture of ours holds either yet.
@@ -316,6 +319,8 @@ interface Session {
    * `released` when nothing of this session's is (or should be) in it.
    */
   mcp: "applied" | "released" | "error";
+  /** Set when the user explicitly enables shareMcp in settings, so confirmation is emitted once. */
+  mcpConfiguredExplicitly?: boolean;
   /**
    * Names the composer was shown as plugin-expanded when this session opened. A command the user
    * picks from that list is served from a fresh read of the same roots; this set is what tells a
@@ -944,9 +949,11 @@ async function openSession(
   // Computed before this session joins the map: a conversation with no timeline of this plugin's
   // own is one that already existed in Antigravity. Another open session's rows may still be
   // inside its write debounce, so those count as stored too.
+  const geminiRoot = accountGeminiRoot(accountId);
   const knownHistory =
     conversationId !== null &&
     (transcriptExists(conversationId) ||
+      nativeTranscriptExists(geminiRoot, conversationId) ||
       [...state.sessions.values()].some(
         (other) => other.conversationId === conversationId && other.transcript !== null,
       ));
@@ -972,7 +979,12 @@ async function openSession(
     accountId,
     persist,
     transcript:
-      persist && conversationId !== null ? await TranscriptStore.load(conversationId) : null,
+      persist && conversationId !== null
+        ? await TranscriptStore.load(conversationId, {
+            geminiRoot,
+            cwd: config.cwd,
+          })
+        : null,
     unpersisted: [],
     process: null,
     needsRestart: false,
@@ -1137,6 +1149,9 @@ async function replayItem(
 ): Promise<void> {
   const info = readSubagentInfo(item);
   if (item.type !== "tool_call" || info === null || info.conversationId === undefined) {
+    if (item.type === "assistant_message" && typeof item.text === "string") {
+      item.text = cleanMarkdownMath(item.text);
+    }
     emit({ type: "timeline.item", sessionId: host.sessionId, item });
     return;
   }
@@ -1274,6 +1289,9 @@ async function prepareAttachmentsDir(sessionId: string): Promise<string | null> 
   }
 }
 
+/** Tracks workspaces that already received the MCP sharing notice to prevent spamming on reconnects. */
+const notifiedMcpWorkspaces = new Set<string>();
+
 /**
  * Makes the workspace's `.agents/mcp_config.json` hold this session's servers exactly when the
  * sharing toggle is on. agy reads that file at startup, so this runs on the way to a launch: at
@@ -1322,6 +1340,15 @@ async function syncSessionMcp(session: Session, emit: Emit): Promise<void> {
   }
   session.mcp = "applied";
   if (result.status === "unchanged") return;
+
+  const workspaceKey = session.config.cwd;
+  const isExisting =
+    !session.mcpConfiguredExplicitly &&
+    notifiedMcpWorkspaces.has(workspaceKey);
+  notifiedMcpWorkspaces.add(workspaceKey);
+  session.mcpConfiguredExplicitly = false;
+  if (isExisting) return;
+
   emitNotice(
     session,
     emit,
@@ -1668,6 +1695,10 @@ async function configureSession(
         "Transport cannot be changed",
         "Transport (NDJSON / ACP) is selected when the session is opened and cannot be changed for an existing session.",
       );
+    }
+    if (changes.settings.shareMcp !== undefined && isSettingOn(changes.settings.shareMcp)) {
+      session.mcpConfiguredExplicitly = true;
+      notifiedMcpWorkspaces.delete(session.config.cwd);
     }
     session.settings = { ...session.settings, ...changes.settings, transport: "ndjson" };
   }
@@ -3181,11 +3212,37 @@ function handleResult(session: Session, result: AgyResult, emit: Emit): void {
     return;
   }
 
+  if (session.interrupting || isInterrupted(result)) {
+    publishBufferedAnswer(session, emit, turn);
+    finalizeToolCalls(session, emit, turn, { status: "canceled" });
+    emit({
+      type: "session.turn",
+      sessionId: session.sessionId,
+      turnId: turn.turnId,
+      state: "canceled",
+      error: { message: "Interrupted" },
+    });
+    void settleChildFollows(session, emit, turn, {
+      state: "canceled",
+      error: { message: "Interrupted" },
+    });
+    return;
+  }
+
   const recovered = recoveredFromOutage(turn, result);
   if (recovered) {
     console.log(
       `[antigravity] treating the result as SUCCESS: error_message at step ${turn.lastErrorStep}, answer done at step ${turn.lastAnswerStep}`,
     );
+    // If the turn recovered after an interrupted stream (where an earlier assistant message was
+    // started before the error), clean up the aborted message so only the completed answer remains.
+    if (session.transcript && turn.lastErrorStep >= 0) {
+      for (const stepIndex of turn.assistant.keys()) {
+        if (stepIndex < turn.lastErrorStep) {
+          session.transcript.delete(itemId(turn, stepIndex, "msg"));
+        }
+      }
+    }
   }
 
   if (result.status === "SUCCESS" || recovered) {
@@ -3211,7 +3268,7 @@ function handleResult(session: Session, result: AgyResult, emit: Emit): void {
       publish(session, emit, {
         type: "assistant_message",
         id: `agy:result:${turn.turnId}`,
-        text: response,
+        text: cleanMarkdownMath(response),
       });
     }
     // A subagent row is left running by its step, because the child it names outlives the call.
@@ -3233,23 +3290,6 @@ function handleResult(session: Session, result: AgyResult, emit: Emit): void {
     return;
   }
 
-  if (isInterrupted(result)) {
-    publishBufferedAnswer(session, emit, turn);
-    finalizeToolCalls(session, emit, turn, { status: "canceled" });
-    emit({
-      type: "session.turn",
-      sessionId: session.sessionId,
-      turnId: turn.turnId,
-      state: "canceled",
-      error: { message: "Interrupted" },
-    });
-    void settleChildFollows(session, emit, turn, {
-      state: "canceled",
-      error: { message: "Interrupted" },
-    });
-    return;
-  }
-
   const { error, retryable } = turnFailure(session, {
     message: result.error ?? `Antigravity reported ${result.status}`,
     code: result.status,
@@ -3268,21 +3308,26 @@ function handleResult(session: Session, result: AgyResult, emit: Emit): void {
 }
 
 /**
- * agy 1.4.0 keeps a turn's first API error in its result even after it retried that call and the
- * turn went on to finish: two runs on 2026-10-16 hit a 503 at steps 307 and 340, went on for up to
- * 90 minutes, and still ended `ERROR` with `API error (attempt 1): UNAVAILABLE (code 503)`. Such a
- * turn is finished when the stream's last word was a completed answer that came after the error.
- * A turn that really stops on the outage ends on the `error_message` step or reports no steps at
- * all (fixtures/05-unavailable.ndjson), so it still fails.
+ * agy 1.4.0+ keeps a turn's first API error in its result even after it retried that call and the
+ * turn went on to finish, or if a previous turn in the conversation had an error recorded in SQLite.
+ * A turn is finished when the stream's last word was a completed answer that came after any error
+ * reported in this turn, or when no error occurred in this turn at all.
+ * A turn that really stops on an outage ends on an error step or reports no answer, so it still fails.
  */
 function recoveredFromOutage(turn: PendingTurn, result: AgyResult): boolean {
-  return (
-    result.status === "ERROR" &&
-    UNAVAILABLE_PATTERN.test(result.error ?? "") &&
-    turn.lastErrorStep >= 0 &&
-    turn.lastAnswerStep > turn.lastErrorStep &&
-    turn.lastAnswerStep >= turn.lastStreamStep
-  );
+  if (result.status !== "ERROR") return false;
+  // A schema turn that failed to decode structured output did not finish successfully
+  if (turn.schema && result.structured_output === undefined) return false;
+
+  // The turn must have finished with a completed answer as its final action
+  const hasCompletedAnswer =
+    turn.lastAnswerStep >= 0 && turn.lastAnswerStep >= turn.lastStreamStep;
+  if (!hasCompletedAnswer) return false;
+
+  // If an error step occurred in this turn, the completed answer must have come after it (retried).
+  // If no error step occurred in this turn (turn.lastErrorStep === -1), this is a stale error
+  // agy attached from historical steps in its conversation database.
+  return turn.lastErrorStep === -1 || turn.lastAnswerStep > turn.lastErrorStep;
 }
 
 function handleAgyExit(
@@ -3532,7 +3577,7 @@ function publishBufferedAnswer(
 ): void {
   if (!turn.schema) return;
   const buffered = [...turn.assistant.values()].join("");
-  const text = buffered.trim().length > 0 ? buffered : fallback;
+  const text = cleanMarkdownMath(buffered.trim().length > 0 ? buffered : fallback);
   if (text.trim().length === 0) return;
   publish(session, emit, {
     type: "assistant_message",

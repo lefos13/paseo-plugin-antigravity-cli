@@ -1189,6 +1189,19 @@ describe("Paseo MCP sharing", () => {
     expect(notices(events, "mcp-shared")).toHaveLength(1);
   });
 
+  it("does not re-emit the mcp-shared notice when reopening an existing session", async () => {
+    const { connection, events } = await connect();
+    await openSession(connection, { mcpServers: SERVERS, settings: { shareMcp: true } });
+    expect(notices(events, "mcp-shared")).toHaveLength(1);
+
+    await connection.send({ type: "session.close", requestId: "close-1", sessionId: "session-1" });
+
+    // Reopen session for the same conversation
+    await openSession(connection, { mcpServers: SERVERS, settings: { shareMcp: true } }, { sessionId: "session-2" });
+    // Still exactly 1 notice emitted across the connection, not duplicated
+    expect(notices(events, "mcp-shared")).toHaveLength(1);
+  });
+
   it("keeps two sessions in one workspace from removing each other's entries", async () => {
     const { connection } = await connect();
     await openSession(connection, { mcpServers: SERVERS, settings: { shareMcp: true } });
