@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,6 +25,8 @@ import {
   childSessionId,
   childTurnId,
 } from "../provider";
+import { AgyAcpClient } from "./client";
+import { sessionGeminiDirPath } from "./gemini-mcp";
 import type { AcpPromptResult } from "./schema";
 import {
   createAcpConnection,
@@ -3247,8 +3249,77 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
   });
 
   describe("Native MCP Sharing", () => {
-    it("maps stdio, http, and sse without touching .agents/mcp_config.json", async () => {
-      const connection = createAcpConnection(ACP_CAPABILITIES, options);
+    const originalHome = process.env.HOME;
+    const originalPaseoHome = process.env.PASEO_HOME;
+
+    beforeEach(() => {
+      const home = join(tempDir, "home");
+      mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+      writeFileSync(
+        join(home, ".gemini", "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { "user-staff": { serverUrl: "http://127.0.0.1:18403/mcp" } } }),
+        "utf8",
+      );
+      process.env.HOME = home;
+      process.env.PASEO_HOME = join(tempDir, "paseo-home");
+    });
+
+    afterEach(() => {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = originalPaseoHome;
+    });
+
+    it("keeps toAcpMcpServers helper compatible for stdio, http, and sse configs", () => {
+      const mapped = toAcpMcpServers({
+        localTool: {
+          type: "stdio",
+          command: "mcp-tool",
+          args: ["serve", "--port", "0"],
+          env: { TOOL_KEY: "secret" },
+        },
+        remoteHttp: {
+          type: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer tok" },
+        },
+        remoteSse: {
+          type: "sse",
+          url: "https://example.com/sse",
+          headers: { "X-Env": "prod" },
+        },
+      });
+      expect(mapped).toHaveLength(3);
+      expect(mapped).toContainEqual({
+        name: "paseo-localTool",
+        command: "mcp-tool",
+        args: ["serve", "--port", "0"],
+        env: [{ name: "TOOL_KEY", value: "secret" }],
+      });
+      expect(mapped).toContainEqual({
+        type: "http",
+        name: "paseo-remoteHttp",
+        url: "https://example.com/mcp",
+        headers: [{ name: "Authorization", value: "Bearer tok" }],
+      });
+      expect(mapped).toContainEqual({
+        type: "sse",
+        name: "paseo-remoteSse",
+        url: "https://example.com/sse",
+        headers: [{ name: "X-Env", value: "prod" }],
+      });
+    });
+
+    it("injects Paseo MCP servers lazily via --gemini-dir overlay and passes empty ACP mcpServers", async () => {
+      const clientConfigs: Array<{ extraArgs?: readonly string[] }> = [];
+      const connection = createAcpConnection(ACP_CAPABILITIES, {
+        ...options,
+        clientFactory: (cfg, opts) => {
+          clientConfigs.push(cfg);
+          return new AgyAcpClient(cfg, opts);
+        },
+      });
       connection.onEvent((e) => events.push(e));
 
       await connection.send({
@@ -3301,39 +3372,53 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
 
       await waitForTurnCompletion("s1");
 
+      // ACP session/new must keep mcpServers empty so agy does not force-eager-load them.
       const newReq = fakeAgent.requestsFor("session/new")[0];
-      const mcpServers = (newReq.params as any).mcpServers;
-      expect(mcpServers).toHaveLength(3);
+      expect((newReq.params as any).mcpServers).toEqual([]);
 
-      expect(mcpServers).toContainEqual({
-        name: "paseo-localTool",
-        command: "mcp-tool",
-        args: ["serve", "--port", "0"],
-        env: [{ name: "TOOL_KEY", value: "secret" }],
+      const overlayDir = sessionGeminiDirPath("s1");
+      expect(clientConfigs[0]?.extraArgs).toEqual(["--gemini-dir", overlayDir]);
+
+      const mergedConfigPath = join(overlayDir, "config", "mcp_config.json");
+      expect(statSync(mergedConfigPath).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(mergedConfigPath, "utf8"))).toEqual({
+        mcpServers: {
+          "user-staff": { serverUrl: "http://127.0.0.1:18403/mcp" },
+          "paseo-localTool": {
+            args: ["serve", "--port", "0"],
+            command: "mcp-tool",
+            disabled: false,
+            env: { TOOL_KEY: "secret" },
+          },
+          "paseo-remoteHttp": {
+            disabled: false,
+            headers: { Authorization: "Bearer tok" },
+            serverUrl: "https://example.com/mcp",
+          },
+          "paseo-remoteSse": {
+            disabled: false,
+            headers: { "X-Env": "prod" },
+            serverUrl: "https://example.com/sse",
+          },
+        },
       });
 
-      expect(mcpServers).toContainEqual({
-        type: "http",
-        name: "paseo-remoteHttp",
-        url: "https://example.com/mcp",
-        headers: [{ name: "Authorization", value: "Bearer tok" }],
-      });
-
-      expect(mcpServers).toContainEqual({
-        type: "sse",
-        name: "paseo-remoteSse",
-        url: "https://example.com/sse",
-        headers: [{ name: "X-Env", value: "prod" }],
-      });
-
-      // No ledger file .agents/mcp_config.json written
+      // No workspace .agents/mcp_config.json written
       expect(existsSync(join(tempDir, ".agents", "mcp_config.json"))).toBe(false);
 
       await connection.close();
+      expect(existsSync(overlayDir)).toBe(false);
     });
 
-    it("shareMcp off passes empty mcpServers list", async () => {
-      const connection = createAcpConnection(ACP_CAPABILITIES, options);
+    it("shareMcp off skips --gemini-dir overlay and passes empty mcpServers list", async () => {
+      const clientConfigs: Array<{ extraArgs?: readonly string[] }> = [];
+      const connection = createAcpConnection(ACP_CAPABILITIES, {
+        ...options,
+        clientFactory: (cfg, opts) => {
+          clientConfigs.push(cfg);
+          return new AgyAcpClient(cfg, opts);
+        },
+      });
       connection.onEvent((e) => events.push(e));
 
       await connection.send({
@@ -3376,12 +3461,15 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
 
       const newReq = fakeAgent.requestsFor("session/new")[0];
       expect((newReq.params as any).mcpServers).toEqual([]);
+      expect(clientConfigs[0]?.extraArgs).toBeUndefined();
+      expect(existsSync(sessionGeminiDirPath("s1"))).toBe(false);
 
       await connection.close();
     });
 
-    it("toggling shareMcp on active session lazily closes client and updates mcpServers on next prompt", async () => {
+    it("toggling shareMcp off closes client, cleans up overlay, and omits --gemini-dir on next prompt", async () => {
       let currentAgent = fakeAgent;
+      const clientConfigs: Array<{ extraArgs?: readonly string[] }> = [];
       const dynamicTransport: AcpConnectionOptions["transport"] = {
         get input() {
           return currentAgent.clientTransport.input;
@@ -3391,7 +3479,13 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
         },
       };
 
-      const connection = createAcpConnection(ACP_CAPABILITIES, { transport: dynamicTransport });
+      const connection = createAcpConnection(ACP_CAPABILITIES, {
+        transport: dynamicTransport,
+        clientFactory: (cfg, opts) => {
+          clientConfigs.push(cfg);
+          return new AgyAcpClient(cfg, opts);
+        },
+      });
       connection.onEvent((e) => events.push(e));
 
       await connection.send({
@@ -3422,7 +3516,10 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
       });
       await waitForTurnCompletion("s1");
 
-      expect((currentAgent.requestsFor("session/new")[0].params as any).mcpServers).toHaveLength(1);
+      const overlayDir = sessionGeminiDirPath("s1");
+      expect((currentAgent.requestsFor("session/new")[0].params as any).mcpServers).toEqual([]);
+      expect(clientConfigs[0]?.extraArgs).toEqual(["--gemini-dir", overlayDir]);
+      expect(existsSync(overlayDir)).toBe(true);
 
       // Toggle shareMcp to off
       await connection.send({
@@ -3434,6 +3531,7 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
         },
       });
 
+      expect(existsSync(overlayDir)).toBe(false);
       const notice = events.find(
         (e) => e.type === "session.notice" && e.sessionId === "s1" && e.notice.id === "mcp-share-changed",
       );
@@ -3459,6 +3557,8 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
       const resumeReq = currentAgent.requestsFor("session/resume")[0];
       expect(resumeReq).toBeDefined();
       expect((resumeReq.params as any).mcpServers).toEqual([]);
+      expect(clientConfigs[1]?.extraArgs).toBeUndefined();
+      expect(existsSync(overlayDir)).toBe(false);
 
       await connection.close();
     });
