@@ -87,6 +87,11 @@ import {
   type AgyAcpClientOptions,
   type AgyAcpClientTransport,
 } from "./client";
+import {
+  prepareSessionGeminiDir,
+  releaseSessionGeminiDir,
+  sweepSessionGeminiDirs,
+} from "./gemini-mcp";
 import type {
   AcpAvailableCommandsUpdate,
   AcpCurrentModeUpdate,
@@ -484,6 +489,11 @@ export function buildOneShotAgyArgs(options: {
   return args;
 }
 
+/**
+ * Kept exported for backward compatibility. Active ACP launches intentionally pass `mcpServers: []`
+ * and instead merge Paseo's servers into a per-session `--gemini-dir` overlay so `agy` loads them
+ * lazily instead of force-preloading every tool into the shared customization budget.
+ */
 export function toAcpMcpServers(
   mcpServers: Record<string, McpServerConfig>,
 ): unknown[] {
@@ -655,6 +665,7 @@ export class AcpSession implements ConfigStateSession {
 
   // Optional transport and hooks for scripted testing
   injectedTransport?: AgyAcpClientTransport | (() => AgyAcpClientTransport);
+  clientFactory?: AcpConnectionOptions["clientFactory"];
   runOneShot?: OneShotRunner;
   readTranscriptFile?: (path: string) => Promise<string> | string;
   statTranscriptFile?: (path: string) => Promise<{ size: number; mtimeMs: number }>;
@@ -1575,17 +1586,46 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
       const transport =
         typeof rawTransport === "function" ? (rawTransport as () => AgyAcpClientTransport)() : (rawTransport as AgyAcpClientTransport | undefined);
 
-      const client = new AgyAcpClient(
-        {
-          cwd: session.config.cwd,
-          binary,
-          env,
-          skipPermissions,
-          extraArgs: options.extraArgs,
-        },
-        {
-          transport,
-          onRequestPermission: async (params) => {
+      const shareMcp = isSettingOn(session.settings.shareMcp);
+      const sessionServers = session.config.mcpServers ?? {};
+      const hasSessionMcp = shareMcp && Object.keys(sessionServers).length > 0;
+      let extraArgs = options.extraArgs ? [...options.extraArgs] : undefined;
+      if (hasSessionMcp) {
+        try {
+          const sessionGeminiDir = await prepareSessionGeminiDir({
+            sessionId: session.sessionId,
+            baseGeminiDir: accountGeminiRoot(session.accountId),
+            servers: sessionServers,
+          });
+          extraArgs = [...(extraArgs ?? []), "--gemini-dir", sessionGeminiDir];
+        } catch (error) {
+          console.error(
+            `[antigravity] could not prepare ACP MCP overlay for ${session.sessionId}:`,
+            error,
+          );
+          emitNotice(
+            session,
+            emit,
+            "mcp-config-invalid",
+            "warning",
+            "Paseo tools were not shared",
+            "Could not merge config/mcp_config.json for this session; continuing without shared Paseo tools.",
+          );
+        }
+      } else {
+        await releaseSessionGeminiDir(session.sessionId);
+      }
+
+      const clientConfig: AgyAcpClientConfig = {
+        cwd: session.config.cwd,
+        binary,
+        env,
+        skipPermissions,
+        extraArgs,
+      };
+      const clientOpts: AgyAcpClientOptions = {
+        transport,
+        onRequestPermission: async (params) => {
             if (session.closing || session.interrupting) {
               return { outcome: { outcome: "cancelled" } };
             }
@@ -1685,8 +1725,10 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
 
             return promise;
           },
-        },
-      );
+        };
+      const client = session.clientFactory
+        ? session.clientFactory(clientConfig, clientOpts)
+        : new AgyAcpClient(clientConfig, clientOpts);
 
       session.client = client;
 
@@ -1710,8 +1752,10 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
 
       await client.initialize();
 
-      const shareMcp = isSettingOn(session.settings.shareMcp);
-      const mcpServers = shareMcp ? toAcpMcpServers(session.config.mcpServers ?? {}) : [];
+      // Always pass empty ACP mcpServers: `agy acp` forces ForceAllToolsEager on ACP session
+      // servers, overflowing the shared ~10k-token customization budget and evicting global skills
+      // and global MCPs. When `shareMcp` is on, Paseo's servers are merged lazily via `--gemini-dir`.
+      const mcpServers: unknown[] = [];
 
       if (session.conversationId) {
         await client.resumeSession({
@@ -3051,6 +3095,9 @@ async function configureSession(
         await session.client.close();
         session.client = null;
       }
+      if (!isSettingOn(changes.settings.shareMcp as JsonValue)) {
+        await releaseSessionGeminiDir(session.sessionId);
+      }
       emitNotice(
         session,
         emit,
@@ -3116,7 +3163,14 @@ async function openSession(
     options.echoTimeoutMs,
     options.fallbackDelayMs,
   );
+  session.clientFactory = options.clientFactory;
   state.sessions.set(input.sessionId, session);
+
+  try {
+    await sweepSessionGeminiDirs(new Set(state.sessions.keys()));
+  } catch {
+    // Best-effort cleanup of stale overlays from dead sessions
+  }
 
   if (conversationId !== null) {
     await updateLastTurnEndStepIndex(session);
@@ -3336,6 +3390,7 @@ async function dispatch(
         await session.client.close();
         session.client = null;
       }
+      await releaseSessionGeminiDir(session.sessionId);
       state.sessions.delete(input.sessionId);
       emit({ type: "session.closed", sessionId: input.sessionId });
       emit({ type: "request.completed", requestId: input.requestId });
@@ -3412,10 +3467,16 @@ export function createAcpConnection(
         if (session.transcript) {
           closingSessions.push(session.transcript.flush());
         }
-        if (session.client) {
-          closingSessions.push(session.client.close());
-          session.client = null;
-        }
+        const clientToClose = session.client;
+        session.client = null;
+        closingSessions.push(
+          (async () => {
+            if (clientToClose) {
+              await clientToClose.close();
+            }
+            await releaseSessionGeminiDir(session.sessionId);
+          })(),
+        );
       }
       state.sessions.clear();
       listeners.clear();
