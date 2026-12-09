@@ -484,6 +484,46 @@ export function buildOneShotAgyArgs(options: {
   return args;
 }
 
+export type InjectedAcpTransport = AgyAcpClientTransport | (() => AgyAcpClientTransport);
+
+function isAcpClientTransport(value: unknown): value is AgyAcpClientTransport {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { input?: unknown; output?: unknown };
+  return (
+    candidate.input !== undefined &&
+    candidate.input !== null &&
+    typeof (candidate.input as { on?: unknown }).on === "function" &&
+    candidate.output !== undefined &&
+    candidate.output !== null &&
+    typeof (candidate.output as { write?: unknown }).write === "function"
+  );
+}
+
+/**
+ * Normalizes an injected ACP test transport (stream pair or factory).
+ * Paseo forwards composer settings such as `providerOptions.transport = "acp"` to `session.open`,
+ * which is a mode string rather than a `{ input, output }` stream pair and must be ignored.
+ */
+export function resolveInjectedAcpTransport(raw: unknown): InjectedAcpTransport | undefined {
+  if (typeof raw === "function") return raw as () => AgyAcpClientTransport;
+  return isAcpClientTransport(raw) ? raw : undefined;
+}
+
+function pickInjectedAcpTransport(
+  primary: unknown,
+  providerOptions: unknown,
+): InjectedAcpTransport | undefined {
+  const opts =
+    providerOptions && typeof providerOptions === "object"
+      ? (providerOptions as Record<string, unknown>)
+      : undefined;
+  return (
+    resolveInjectedAcpTransport(primary) ??
+    resolveInjectedAcpTransport(opts?.transport) ??
+    resolveInjectedAcpTransport(opts?.acpTransport)
+  );
+}
+
 export function toAcpMcpServers(
   mcpServers: Record<string, McpServerConfig>,
 ): unknown[] {
@@ -1568,12 +1608,13 @@ async function ensureClient(session: AcpSession, emit: Emit): Promise<AgyAcpClie
       const env = home === null ? session.config.env : { ...session.config.env, HOME: home };
       const skipPermissions = approvalPolicy(session) === "skip";
 
-      const rawTransport =
-        session.injectedTransport ??
-        (session.config.providerOptions as Record<string, unknown> | undefined)?.transport ??
-        (session.config.providerOptions as Record<string, unknown> | undefined)?.acpTransport;
-      const transport =
-        typeof rawTransport === "function" ? (rawTransport as () => AgyAcpClientTransport)() : (rawTransport as AgyAcpClientTransport | undefined);
+      const resolvedTransport = pickInjectedAcpTransport(
+        session.injectedTransport,
+        session.config.providerOptions,
+      );
+      const rawClientTransport =
+        typeof resolvedTransport === "function" ? resolvedTransport() : resolvedTransport;
+      const transport = isAcpClientTransport(rawClientTransport) ? rawClientTransport : undefined;
 
       const client = new AgyAcpClient(
         {
@@ -3095,10 +3136,7 @@ async function openSession(
   const accountId = resolveAccountId(input.persistence, conversationId);
   const providerOpts = readProviderOptions(config);
 
-  const rawTransport =
-    options.transport ??
-    (config.providerOptions as Record<string, unknown> | undefined)?.transport ??
-    (config.providerOptions as Record<string, unknown> | undefined)?.acpTransport;
+  const injectedTransport = pickInjectedAcpTransport(options.transport, config.providerOptions);
 
   const childCapabilities = state.capabilities.filter((c) => c === "session.subsession");
   const session = new AcpSession(
@@ -3106,7 +3144,7 @@ async function openSession(
     config,
     conversationId,
     accountId,
-    rawTransport as AgyAcpClientTransport | (() => AgyAcpClientTransport) | undefined,
+    injectedTransport,
     options.runOneShot,
     options.readTranscriptFile,
     options.statTranscriptFile,
