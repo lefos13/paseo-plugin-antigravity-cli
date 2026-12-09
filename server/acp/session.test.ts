@@ -28,6 +28,7 @@ import {
 import type { AcpPromptResult } from "./schema";
 import {
   createAcpConnection,
+  resolveInjectedAcpTransport,
   type AcpConnectionOptions,
   type OneShotArgs,
   type OneShotResult,
@@ -5779,6 +5780,131 @@ describe("ACP Parity & Advanced Flows (Phase 3c)", () => {
         expect(notice).toBeUndefined();
 
         await router.close();
+      });
+    });
+
+    describe("resolveInjectedAcpTransport & providerOptions.transport guard", () => {
+      async function waitForLocalTurn(
+        localEvents: ProviderEvent[],
+        sessionId: string,
+        timeoutMs = 5_000,
+      ): Promise<Extract<ProviderEvent, { type: "session.turn" }>> {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          const match = localEvents.find(
+            (e): e is Extract<ProviderEvent, { type: "session.turn" }> =>
+              e.type === "session.turn" &&
+              e.sessionId === sessionId &&
+              (e.state === "completed" || e.state === "failed" || e.state === "canceled"),
+          );
+          if (match) return match;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`Timed out waiting for turn in session ${sessionId}`);
+      }
+
+      it("ignores mode strings and non-stream objects while accepting stream pairs or factories", () => {
+        expect(resolveInjectedAcpTransport("acp")).toBeUndefined();
+        expect(resolveInjectedAcpTransport("ndjson")).toBeUndefined();
+        expect(resolveInjectedAcpTransport(undefined)).toBeUndefined();
+        expect(resolveInjectedAcpTransport(null)).toBeUndefined();
+        expect(resolveInjectedAcpTransport({})).toBeUndefined();
+        expect(resolveInjectedAcpTransport({ input: undefined, output: undefined })).toBeUndefined();
+
+        const fake = new FakeAcpAgent();
+        try {
+          expect(resolveInjectedAcpTransport(fake.clientTransport)).toBe(fake.clientTransport);
+          const factory = () => fake.clientTransport;
+          expect(resolveInjectedAcpTransport(factory)).toBe(factory);
+        } finally {
+          fake.close();
+        }
+      });
+
+      it("does not treat providerOptions.transport='acp' as an injected transport or shadow acpTransport", async () => {
+        const localEvents: ProviderEvent[] = [];
+        const conn = createAcpConnection(ACP_CAPABILITIES);
+        conn.onEvent((e) => localEvents.push(e));
+
+        await conn.send({
+          type: "session.open",
+          requestId: "r-po-1",
+          sessionId: "s-po-1",
+          config: makeConfig({
+            model: "gemini-4-hydrogen",
+            mode: "accept-edits",
+            settings: { transport: "acp" },
+            providerOptions: {
+              shareMcp: "on",
+              approvalPolicy: "skip",
+              transport: "acp",
+              sandbox: "off",
+              acpTransport: fakeAgent.clientTransport,
+            },
+          }),
+          history: "skip",
+        });
+
+        await conn.send({
+          type: "session.prompt",
+          sessionId: "s-po-1",
+          prompt: {
+            clientMessageId: "m-po-1",
+            delivery: "auto",
+            input: {
+              type: "message",
+              content: [{ type: "text", text: "hello" }],
+            },
+          },
+        });
+
+        const turn = await waitForLocalTurn(localEvents, "s-po-1");
+        expect(turn.state).toBe("completed");
+
+        await conn.close();
+      });
+
+      it("spawns agy instead of throwing input.on is not a function when providerOptions.transport='acp'", async () => {
+        const localEvents: ProviderEvent[] = [];
+        const conn = createAcpConnection(ACP_CAPABILITIES);
+        conn.onEvent((e) => localEvents.push(e));
+
+        const missingBinary = join(tempDir, "nonexistent-agy");
+        await conn.send({
+          type: "session.open",
+          requestId: "r-po-spawn-1",
+          sessionId: "s-po-spawn-1",
+          config: makeConfig({
+            settings: { transport: "acp" },
+            providerOptions: {
+              transport: "acp",
+              agyPath: missingBinary,
+            },
+          }),
+          history: "skip",
+        });
+
+        await conn.send({
+          type: "session.prompt",
+          sessionId: "s-po-spawn-1",
+          prompt: {
+            clientMessageId: "m-po-spawn-1",
+            delivery: "auto",
+            input: {
+              type: "message",
+              content: [{ type: "text", text: "hello" }],
+            },
+          },
+        });
+
+        const turn = await waitForLocalTurn(localEvents, "s-po-spawn-1");
+        expect(turn.state).toBe("failed");
+        if (turn.state === "failed") {
+          expect(turn.error?.message).toBeDefined();
+          expect(turn.error?.message).not.toContain("input.on is not a function");
+        }
+
+        await conn.close();
       });
     });
   });
